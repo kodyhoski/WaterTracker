@@ -374,7 +374,7 @@ class Engine {
     // delay
     this.dlen = Math.ceil(sr * 6); this.dL = new Float32Array(this.dlen); this.dR = new Float32Array(this.dlen); this.dw = 0;
     this.dTime = sr * 0.25; this.dLfo = 0; this.dlpL = 0; this.dlpR = 0; this.dhpL = 0; this.dhpR = 0; this.dHoldL = 0; this.dHoldR = 0; this.dHc = 0;
-    this.limEnv = 0; this.mHold = [0, 0]; this.mHc = 0;
+    this.limEnv = 0; this.mHold = [0, 0]; this.mHc = 0; this.mPk = 0; this.insDryL = new Float32Array(B); this.insDryR = new Float32Array(B);
     this.meterPk = new Float32Array(NTR + 1);
   }
 
@@ -394,16 +394,24 @@ class Engine {
     const tc = this.p.tracks[t], T = this.tb[t], sr = this.sr;
     if (tc.ins) for (let k = 0; k < 2; k++) { const d = tc.ins[k];
       if (!d || d.type === 'none' || !INS[d.type]) { const o = T.ins[k]; if (o && o.s && INS[o.type] && INS[o.type].free) INS[o.type].free(o.s); T.ins[k] = null; continue; }
-      if (!d.on) continue;
+      const dk = 'dead' + k; if (!d.on) { T[dk] = null; continue; }
+      if (T[dk] && T[dk] === d.type) continue; // kept bypassed after repeated invalid output: dry signal passes until the slot is toggled
       let st = T.ins[k];
       if (!st || st.type !== d.type || (!st.s && INS[d.type] && INS[d.type].fx && this.fx)) {
         if (st && st.s && INS[st.type] && INS[st.type].free) INS[st.type].free(st.s);
         const D = INS[d.type]; st = T.ins[k] = { type: d.type, s: D && (!D.fx || this.fx) ? D.make(sr, this) : null };
       }
-      if (st.s) { INS[d.type].run(st.s, d.p, TL, TR, N, this, t);
+      if (st.s) { const inOk = finiteBuf(TL, TR, N), keepL = this.insDryL, keepR = this.insDryR; keepL.set(TL.subarray(0, N)); keepR.set(TR.subarray(0, N));
+        INS[d.type].run(st.s, d.p, TL, TR, N, this, t);
         // safety net: one invalid sample (NaN/Infinity) left inside an effect's filters stays there for good and silences
         // the track (and anything mixed after it). If that happens, rebuild the effect fresh and drop this block.
-        if (!finiteBuf(TL, TR, N)) { if (INS[d.type].free) INS[d.type].free(st.s); T.ins[k] = null; TL.fill(0, 0, N); TR.fill(0, 0, N); this.resets.length < 32 && this.resets.push({ tr: t, slot: k, type: d.type }); } } }
+        if (!finiteBuf(TL, TR, N)) { if (INS[d.type].free) INS[d.type].free(st.s); T.ins[k] = null;
+          // rebuilding an effect every block would overload the audio thread and silence everything, so after 3 failures
+          // within 2 seconds the slot is bypassed (its input passes through dry) until it's switched off and on
+          const fk = 'fail' + k, now = this.clock; let f = T[fk]; if (!f || now - f.t0 > this.sr * 2) f = T[fk] = { t0: now, n: 0 }; f.n++;
+          const dead = f.n >= 3; if (dead) { T[dk] = d.type; T[fk] = null; TL.set(keepL.subarray(0, N)); TR.set(keepR.subarray(0, N)); } else { TL.fill(0, 0, N); TR.fill(0, 0, N); }
+          this.resets.length < 32 && this.resets.push({ tr: t, slot: k, type: d.type, inOk, dead, mb: this.fx && this.fx.mb ? +this.fx.mb().toFixed(1) : 0,
+            p: JSON.stringify(d.p).slice(0, 200), ptr: st.s && st.s.p !== undefined ? st.s.p : -1 }); } } }
   }
 
   // ---------------- effect column (Impulse Tracker commands, per track, per tick) ----------------
@@ -818,8 +826,17 @@ class Engine {
       T.wD = wD; T.wV = wV;
       T.peak = pk; this.meterPk[t] = pk;
     }
-    this.delay(N); this.reverb(N); this.master(outL, outR, N);
+    this.delay(N); this.reverb(N);
+    // safety net: an invalid value (NaN/Infinity) that got into the delay, reverbs or master would stay there for good and
+    // silence everything. If one shows up, clear those effects' memory and the limiter, drop this block, and say so.
+    if (!finiteBuf(this.mL, this.mR, N) || !(this.limEnv < 1e30)) { this.mL.fill(0, 0, N); this.mR.fill(0, 0, N); this.resetBuses(); this.resets.length < 32 && this.resets.push({ tr: -1, slot: -1 }); }
+    this.master(outL, outR, N);
+    let pk = this.mPk * 0.9, nn = 0; for (let i = 0; i < N; i++) { const a = outL[i] < 0 ? -outL[i] : outL[i]; if (a > pk) pk = a; else if (a !== a) nn++; }
+    if (nn) { outL.fill(0, 0, N); outR.fill(0, 0, N); this.resetBuses(); }
+    this.mPk = pk;
   }
+  resetBuses() { const sr = this.sr; this.dL.fill(0); this.dR.fill(0); if (!(this.dTime > 0)) this.dTime = sr * 0.25; this.dlpL = this.dlpR = this.dhpL = this.dhpR = this.dHoldL = this.dHoldR = 0; this.dLfo = 0;
+    this.rvU = [new GritVerb(sr), new LushVerb(sr), new ShimVerb(sr)]; this.limEnv = 0; this.mHold = [0, 0]; this.mHc = 0; }
 
   delay(N) {
     const d = this.p.fx.dly, sr = this.sr, buf = this.dlen;
@@ -1223,6 +1240,7 @@ function chordName(d) { const S = scaleSteps(), L = S.length, iv = k => { const 
 function resolveCell(p, t, r) { const c = p.tracks[t][r]; if (!c || c.dg === undefined) return false; const n = clamp(degNote(c.dg + (P.tracks[t].mel ? chordAt(p, r) : 0)), 0, 119); if (c.n === n) return false; c.n = n; return true; }
 function resolveAll() { P.patterns.forEach((p, pi) => { let ch = false; for (let t = 0; t < NTR; t++) for (let r = 0; r < p.len; r++) if (resolveCell(p, t, r)) ch = true; if (ch) sendPat(pi); }); refreshAll(); }
 
+const VER = 'v24';
 const UI = { pat: 0, row: 0, tr: 0, oct: 4, smp: 0, step: 1, sel: null, selOn: false, follow: true, mode: 'pattern', playing: false, view: 'vPat', ord: 0, clip: null, bank: 0, insTr: 0 };
 // ---------------- undo tree: every edit is a node; going back and editing starts a new branch and keeps the old one ----------------
 const UT = { root: { id: 0, parent: null, kids: [], t: Date.now() }, n: 0, nodes: 0, bytes: 0 }; UT.cur = UT.root;
@@ -1292,21 +1310,22 @@ async function initAudio() {
   ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
   const src = ENG + `
 class TP extends AudioWorkletProcessor{constructor(){super();this.e=new Engine(sampleRate);this.k=0;this.port.onmessage=m=>this.msg(m.data);}
-msg(d){const e=this.e;switch(d.t){case'proj':e.setProject(d.p);break;case'mix':if(e.p){e.p.tracks=d.tracks;e.p.fx=d.fx;if(e.p.bpm!==d.bpm)e.bpm=d.bpm;e.p.bpm=d.bpm;e.p.lpb=d.lpb;e.p.speed=d.speed;e.p.swing=d.swing;e.p.tun=d.tun;}break;
+msg(d){try{this.msg2(d);}catch(err){this.port.postMessage({t:'eerr',w:'msg '+d.t,m:String(err&&err.stack||err).slice(0,600)});}}
+msg2(d){const e=this.e;switch(d.t){case'proj':e.setProject(d.p);break;case'mix':if(e.p){e.p.tracks=d.tracks;e.p.fx=d.fx;if(e.p.bpm!==d.bpm)e.bpm=d.bpm;e.p.bpm=d.bpm;e.p.lpb=d.lpb;e.p.speed=d.speed;e.p.swing=d.swing;e.p.tun=d.tun;}break;
 case'cell':e.setCell(d.pi,d.tr,d.r,d.c);break;case'pat':e.setPattern(d.pi,d.pat);break;case'order':if(e.p)e.p.order=d.order;break;
 case'smp':e.setSample(d.slot,d.s);break;case'smeta':if(e.samples[d.slot])e.samples[d.slot].meta=d.meta;break;
 case'play':e.play(d.mode,d.ord,d.pat,d.row);break;case'stop':e.stop();break;case'follow':e.followPat=d.pat;break;
 case'fx':try{e.fx=new FXHost(d.bytes);}catch(err){this.port.postMessage({t:'err',m:String(err)});}break;
 case'prev':e.preview(d.tr,d.c);break;case'tap':{const r=e.tapAt(e.clock+Math.round(d.ct*sampleRate-currentFrame));this.port.postMessage({t:'tapres',id:d.id,r});break;}case'prevOff':if(e.tb[8].cur)e.release(e.tb[8].cur,0.02);break;case'throw':e.tb[d.tr].throwD=d.v;break;}}
-process(i,o){const out=o[0];const L=out[0],R=out[1]||new Float32Array(L.length);this.e.process(L,R,L.length);
+process(i,o){const out=o[0];const L=out[0],R=out[1]||new Float32Array(L.length);try{this.e.process(L,R,L.length);}catch(err){L.fill(0);R.fill(0);if((this.ec=(this.ec|0)+1)<4)this.port.postMessage({t:'eerr',w:'process',m:String(err&&err.stack||err).slice(0,600)});}
 if(this.e.posMsgs.length){this.port.postMessage({t:'pos',a:this.e.posMsgs});this.e.posMsgs=[];}
-if(++this.k%6===0){this.port.postMessage({t:'m',pk:Array.from(this.e.meterPk),fx:this.e.fx?this.e.fx.mb():0,rs:this.e.resets.length?this.e.resets:null});this.e.resets=[];}return true;}}
+if(++this.k%6===0){this.port.postMessage({t:'m',pk:Array.from(this.e.meterPk),fx:this.e.fx?this.e.fx.mb():0,mp:this.e.mPk,rs:this.e.resets.length?this.e.resets:null});this.e.resets=[];}return true;}}
 registerProcessor('tessera',TP);`;
   const url = URL.createObjectURL(new Blob([src], { type: 'application/javascript' }));
   await ctx.audioWorklet.addModule(url);
   node = new AudioWorkletNode(ctx, 'tessera', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
   node.connect(ctx.destination);
-  node.port.onmessage = m => onEngine(m.data);
+  node.port.onmessage = m => onEngine(m.data); node.onprocessorerror = e => { diagLog('Audio processor stopped: ' + (e && e.message || 'processorerror')); toast('Audio engine stopped, see Tools → Audio check'); };
   post({ t: 'fx', bytes: FXBYTES.slice().buffer });
   post({ t: 'proj', p: engProj() });
   for (let i = 0; i < NSLOT; i++) if (SD[i]) sendSample(i);
@@ -1328,14 +1347,16 @@ function sendMix() { saveSoon(); post({ t: 'mix', tracks: P.tracks, fx: P.fx, bp
 function sendSample(i) { const d = SD[i]; post({ t: 'smp', slot: i, s: d ? { L: d.L, R: d.R || d.L, len: d.len, sr: d.sr, meta: P.smeta[i] } : null }); }
 function sendMeta(i) { saveSoon(); post({ t: 'smeta', slot: i, meta: P.smeta[i] }); }
 
-let rsLast = 0;
-function fxResetNote(rs) { const now = Date.now(); if (now - rsLast < 4000) return; rsLast = now; const r = rs[0], tn = P.tracks[r.tr] ? P.tracks[r.tr].name : 'track ' + (r.tr + 1);
-  toast(r.slot < 0 ? `${tn}: invalid audio (NaN) reached the track and was muted for that moment` : `${tn}: ${INSPEC[r.type] ? INSPEC[r.type].n : r.type} in slot ${r.slot + 1} hit an invalid value (NaN) and was restarted`); }
+let rsLast = 0; const DIAG = { log: [], mp: 0, pk: null, fx: 0, mt: 0 };
+function diagLog(m) { DIAG.log.push(new Date().toLocaleTimeString() + '  ' + m); if (DIAG.log.length > 40) DIAG.log.shift(); }
+function fxResetNote(rs) { for (const r of rs) diagLog(r.tr < 0 ? 'Invalid value in delay/reverb/master, cleared' : r.slot < 0 ? 'Invalid audio on track ' + (r.tr + 1) + ', muted' : 'Track ' + (r.tr + 1) + ' slot ' + (r.slot + 1) + ' ' + r.type + (r.dead ? ' BYPASSED' : ' restarted') + ' after invalid value · input ' + (r.inOk ? 'ok' : 'bad') + ' · ptr ' + r.ptr + ' · fx ' + r.mb + ' MB · ' + r.p); const now = Date.now(), dr = rs.find(x => x.dead); if (!dr && now - rsLast < 4000) return; rsLast = now; const r = dr || rs[0], tn = P.tracks[r.tr] ? P.tracks[r.tr].name : 'track ' + (r.tr + 1);
+  toast(r.tr < 0 ? 'Delay/reverb/master hit an invalid value (NaN) and was cleared' : r.slot < 0 ? `${tn}: invalid audio (NaN) reached the track and was muted for that moment` : `${tn}: ${INSPEC[r.type] ? INSPEC[r.type].n : r.type} in slot ${r.slot + 1} ${r.dead ? 'kept failing (NaN), so it is bypassed until you switch it off and on' : 'hit an invalid value (NaN) and was restarted'}`); }
 function onEngine(d) {
   if (d.t === 'pos') showPos(d.a[d.a.length - 1]);
   if (d.t === 'tapres') tapResult(d);
-  else if (d.t === 'm') { meters(d.pk); if (d.fx !== fxMB) { fxMB = d.fx; memInfo(); } if (d.rs) fxResetNote(d.rs); }
-  else if (d.t === 'err') toast('Effects failed to load: ' + d.m);
+  else if (d.t === 'm') { meters(d.pk); if (d.fx !== fxMB) { fxMB = d.fx; memInfo(); } if (d.rs) fxResetNote(d.rs); DIAG.mp = d.mp; DIAG.pk = d.pk; DIAG.fx = d.fx; DIAG.mt = Date.now(); }
+  else if (d.t === 'err') { diagLog('Effects failed to load: ' + d.m); toast('Effects failed to load: ' + d.m); }
+  else if (d.t === 'eerr') { diagLog('Engine error (' + d.w + '): ' + d.m); toast('Audio engine error, see Tools → Audio check'); }
 }
 
 // ---------------- transport ----------------
@@ -1500,6 +1521,37 @@ function utDesc(n) {
   const other = ['len', 'tl', 'ch', 'name'].filter(k => JSON.stringify(a[k]) !== JSON.stringify(b[k]));
   return `P${pad2(n.pi)} · ${cells ? cells + ' cell' + (cells > 1 ? 's' : '') : ''}${cells && other.length ? ' + ' : ''}${other.map(k => ({ len: 'length', tl: 'track length', ch: 'chords', name: 'name' }[k])).join(', ')}${!cells && !other.length ? 'no change' : ''}`;
 }
+// ---------------- audio check: tells where sound stops (phone audio, engine, a track, an effect) ----------------
+let diagT = null;
+function openDiag() {
+  $('#toolTitle').textContent = 'AUDIO CHECK';
+  $('#toolBody').innerHTML = `<div class="hint">Tap Test tone first. It plays a beep straight to the speaker, skipping Tessera's engine: if you can't hear it, iOS has blocked the app's audio (check volume, Bluetooth, other apps playing).</div>
+  <div class="trow"><button id="dgTone" style="flex:1">Test tone</button><button id="dgRestart" style="flex:1">Restart audio</button></div>
+  <div class="trow"><button id="dgCopy" style="flex:1">Copy report</button></div>
+  <pre id="dgOut" style="white-space:pre-wrap;font:11px var(--mono);color:var(--dim);margin:8px 0 0"></pre>`;
+  $('#dgTone').onclick = async () => { await initAudio(); const o = ctx.createOscillator(), g = ctx.createGain(); o.frequency.value = 440; g.gain.setValueAtTime(0.25, ctx.currentTime); g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.8); o.connect(g).connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.85); diagLog('Test tone played (ctx ' + ctx.state + ')'); };
+  $('#dgRestart').onclick = async () => { await restartAudio(); diagLog('Audio restarted'); };
+  $('#dgCopy').onclick = async () => { try { await navigator.clipboard.writeText(diagText()); toast('Report copied'); } catch (e) { toast('Copy failed: select the text instead'); } };
+  const tick = () => { const el = $('#dgOut'); if (!el || !$('#shTools').classList.contains('show')) { clearInterval(diagT); diagT = null; return; } el.textContent = diagText(); };
+  clearInterval(diagT); diagT = setInterval(tick, 300); tick();
+  openSheet('#shTools');
+}
+function diagText() {
+  const age = DIAG.mt ? ((Date.now() - DIAG.mt) / 1000).toFixed(1) + 's ago' : 'never';
+  const sol = P.tracks.some(t => t.solo);
+  return [`Tessera ${VER}`, `Audio: ${ctx ? ctx.state + ' · ' + ctx.sampleRate + ' Hz' : 'not started'} · engine ${node ? 'loaded' : 'none'} · isolated ${self.crossOriginIsolated ? 'yes' : 'no'}`,
+    `Engine last reported: ${age} · playing ${UI.playing ? 'yes' : 'no'} · plugin effects ${DIAG.fx ? DIAG.fx.toFixed(0) + ' MB' : 'not loaded'}`,
+    `Master out peak: ${(+DIAG.mp || 0).toFixed(3)}`,
+    'Tracks (peak · mute/solo · inserts):', ...P.tracks.map((t, i) => `  ${i + 1} ${t.name}: ${DIAG.pk ? (+DIAG.pk[i] || 0).toFixed(3) : '-'}${t.mute ? ' MUTED' : ''}${t.solo ? ' SOLO' : ''}${sol && !t.solo ? ' (silenced by solo)' : ''} · vol ${(+t.vol).toFixed(2)} · ${(t.ins || []).map(d => d && d.type !== 'none' ? d.type + (d.on ? '' : ' (off)') : '-').join(', ')}`),
+    `Samples loaded: ${SD.filter(Boolean).length} of ${P.smeta.filter(Boolean).length} · keyboard slot ${sid(UI.smp)} ${SD[UI.smp] ? 'loaded' : P.smeta[UI.smp] ? 'NOT loaded' : 'empty'}`,
+    'Log:', ...(DIAG.log.length ? DIAG.log : ['  (nothing)'])].join('\n');
+}
+async function restartAudio() {
+  const was = UI.playing; if (was) $('#play').click();
+  try { if (node) node.disconnect(); if (ctx) await ctx.close(); } catch (e) {}
+  ctx = null; node = null; await initAudio(); sendMix(); if (was) $('#play').click();
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && ctx && ctx.state !== 'running') ctx.resume().catch(() => {}); });
 function openHistory() {
   const rows = []; const walk = (x, depth, branch) => { rows.push([x, depth, branch]); const ks = x.kids; ks.forEach((k, i) => walk(k, ks.length > 1 ? depth + 1 : depth, ks.length > 1 ? i + 1 : 0)); };
   walk(UT.root, 0, 0);
@@ -1913,7 +1965,7 @@ function openTools() {
   $('#toolTitle').textContent = selRect() ? `TOOLS · ${R.r1 - R.r0 + 1} rows × ${R.t1 - R.t0 + 1} trk` : 'TOOLS · whole ' + P.tracks[UI.tr].name;
   const opts = NUMP.map(s => `<option value="${s.k}">${s.l}</option>`).join('');
   $('#toolBody').innerHTML = `
-  <div class="trow"><button id="openHist" style="flex:1">History (undo tree)</button></div>
+  <div class="trow"><button id="openHist" style="flex:1">History (undo tree)</button><button id="openDiag" style="flex:1">Audio check</button></div>
   <div class="trow"><button id="openDraw" class="on" style="flex:1">Draw modulation…</button><button id="openTap" class="on" style="flex:1">Tap to pattern</button></div>
   <div class="grp">EDIT</div>
   <div class="trow"><button data-a="copy">Copy</button><button data-a="cut">Cut</button><button data-a="paste">Paste at cursor</button><button data-a="clear">Clear</button></div>
@@ -1970,7 +2022,7 @@ function openTools() {
   const setTL = v => { const p = pat(); pushUndo(); p.tl = p.tl || []; if (v >= p.len) delete p.tl[UI.tr]; else p.tl[UI.tr] = v; $('#tlV').textContent = $('#tlRv').textContent = trLen(p, UI.tr); $('#tlR').value = trLen(p, UI.tr); sendPat(); refreshAll(); };
   $('#tlR').onchange = e => setTL(+e.target.value); $('#tlR').oninput = e => { $('#tlRv').textContent = e.target.value; };
   $('#tlAll').onclick = () => setTL(pat().len);
-  $('#phSave').onclick = savePhrase; renderPhrases(); $('#openDraw').onclick = () => { closeSheets(); openDraw(); }; $('#openTap').onclick = () => { closeSheets(); openTap(); }; $('#openHist').onclick = () => openHistory();
+  $('#phSave').onclick = savePhrase; renderPhrases(); $('#openDraw').onclick = () => { closeSheets(); openDraw(); }; $('#openDiag').onclick = () => openDiag(); $('#openTap').onclick = () => { closeSheets(); openTap(); }; $('#openHist').onclick = () => openHistory();
   openSheet('#shTools');
 }
 function snap(v, s) { return Math.round(v / s.st) * s.st; }
