@@ -319,6 +319,7 @@ class SVF {
 function cut01(v) { return 20 * Math.pow(1000, v); } // 0..1 -> 20 Hz..20 kHz
 
 // per-track loop length: a track shorter than its pattern repeats from its own row 0 (and restarts with the pattern)
+function finiteBuf(L, R, N) { let a = 0; for (let i = 0; i < N; i++) a += L[i] * 0 + R[i] * 0; return a === 0; }
 function trRow(P, tr, r) { const L = P.tl && P.tl[tr]; return L > 0 && L < P.len ? r % L : r; }
 const FXCMD = ['J', 'H', 'R', 'D', 'T'];
 // Impulse Tracker's 256-step sine table (as in Schism Tracker), used by vibrato and tremolo
@@ -362,7 +363,7 @@ class Engine {
     this.clock = 0;
     this.pending = [];
     this.rng = mulberry(1);
-    this.posMsgs = [];
+    this.posMsgs = []; this.resets = [];
     const B = 128;
     this.tb = []; for (let t = 0; t <= NTR; t++) this.tb.push({ L: new Float32Array(B), R: new Float32Array(B), eA: new Float32Array(B), eD: new Float32Array(B), eV: new Float32Array(B), wD: 0, wV: 0, f: new SVF(), cur: null, peak: 0, throwD: 0, ins: [null, null] });
     this.free = 0; this.blockPos = 0;
@@ -399,7 +400,10 @@ class Engine {
         if (st && st.s && INS[st.type] && INS[st.type].free) INS[st.type].free(st.s);
         const D = INS[d.type]; st = T.ins[k] = { type: d.type, s: D && (!D.fx || this.fx) ? D.make(sr, this) : null };
       }
-      if (st.s) INS[d.type].run(st.s, d.p, TL, TR, N, this, t); }
+      if (st.s) { INS[d.type].run(st.s, d.p, TL, TR, N, this, t);
+        // safety net: one invalid sample (NaN/Infinity) left inside an effect's filters stays there for good and silences
+        // the track (and anything mixed after it). If that happens, rebuild the effect fresh and drop this block.
+        if (!finiteBuf(TL, TR, N)) { if (INS[d.type].free) INS[d.type].free(st.s); T.ins[k] = null; TL.fill(0, 0, N); TR.fill(0, 0, N); this.resets.length < 32 && this.resets.push({ tr: t, slot: k, type: d.type }); } } }
   }
 
   // ---------------- effect column (Impulse Tracker commands, per track, per tick) ----------------
@@ -793,6 +797,7 @@ class Engine {
       T.quiet = any ? 0 : (T.quiet | 0) + N;
       const hasTail = tc.ins && tc.ins.some(d => d && d.on && INS[d.type] && INS[d.type].fx);
       if (T.quiet > sr * 0.6 && !hasTail) { T.peak = pk; this.meterPk[t] = pk; continue; }
+      if (!finiteBuf(TL, TR, N)) { TL.fill(0, 0, N); TR.fill(0, 0, N); this.resets.length < 32 && this.resets.push({ tr: t, slot: -1 }); }
       this.runInserts(t, TL, TR, N);
       const kl = vol * gl, kr = vol * gr, lo = dj < 0;
       let wD = T.wD, wV = T.wV;
@@ -1295,7 +1300,7 @@ case'fx':try{e.fx=new FXHost(d.bytes);}catch(err){this.port.postMessage({t:'err'
 case'prev':e.preview(d.tr,d.c);break;case'tap':{const r=e.tapAt(e.clock+Math.round(d.ct*sampleRate-currentFrame));this.port.postMessage({t:'tapres',id:d.id,r});break;}case'prevOff':if(e.tb[8].cur)e.release(e.tb[8].cur,0.02);break;case'throw':e.tb[d.tr].throwD=d.v;break;}}
 process(i,o){const out=o[0];const L=out[0],R=out[1]||new Float32Array(L.length);this.e.process(L,R,L.length);
 if(this.e.posMsgs.length){this.port.postMessage({t:'pos',a:this.e.posMsgs});this.e.posMsgs=[];}
-if(++this.k%6===0)this.port.postMessage({t:'m',pk:Array.from(this.e.meterPk),fx:this.e.fx?this.e.fx.mb():0});return true;}}
+if(++this.k%6===0){this.port.postMessage({t:'m',pk:Array.from(this.e.meterPk),fx:this.e.fx?this.e.fx.mb():0,rs:this.e.resets.length?this.e.resets:null});this.e.resets=[];}return true;}}
 registerProcessor('tessera',TP);`;
   const url = URL.createObjectURL(new Blob([src], { type: 'application/javascript' }));
   await ctx.audioWorklet.addModule(url);
@@ -1323,10 +1328,13 @@ function sendMix() { saveSoon(); post({ t: 'mix', tracks: P.tracks, fx: P.fx, bp
 function sendSample(i) { const d = SD[i]; post({ t: 'smp', slot: i, s: d ? { L: d.L, R: d.R || d.L, len: d.len, sr: d.sr, meta: P.smeta[i] } : null }); }
 function sendMeta(i) { saveSoon(); post({ t: 'smeta', slot: i, meta: P.smeta[i] }); }
 
+let rsLast = 0;
+function fxResetNote(rs) { const now = Date.now(); if (now - rsLast < 4000) return; rsLast = now; const r = rs[0], tn = P.tracks[r.tr] ? P.tracks[r.tr].name : 'track ' + (r.tr + 1);
+  toast(r.slot < 0 ? `${tn}: invalid audio (NaN) reached the track and was muted for that moment` : `${tn}: ${INSPEC[r.type] ? INSPEC[r.type].n : r.type} in slot ${r.slot + 1} hit an invalid value (NaN) and was restarted`); }
 function onEngine(d) {
   if (d.t === 'pos') showPos(d.a[d.a.length - 1]);
   if (d.t === 'tapres') tapResult(d);
-  else if (d.t === 'm') { meters(d.pk); if (d.fx !== fxMB) { fxMB = d.fx; memInfo(); } }
+  else if (d.t === 'm') { meters(d.pk); if (d.fx !== fxMB) { fxMB = d.fx; memInfo(); } if (d.rs) fxResetNote(d.rs); }
   else if (d.t === 'err') toast('Effects failed to load: ' + d.m);
 }
 
