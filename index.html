@@ -23,10 +23,10 @@
 :root{--top:calc(env(safe-area-inset-top) + 0px); --bot:env(safe-area-inset-bottom); --r:0}
 /* ===== MATRIX: green phosphor on black, old-computer boxes ===== */
 :root,html[data-theme=matrix]{
-  --bg:#000; --well:#000; --panel:#010a05; --panel2:#020d07; --panel3:#031309; --rowb:#03140a; --rowB:#06240f; --line:#0f5326; --edge:#0f5326;
-  --txt:#4dff88; --txt2:#2fd46a; --dim:#21a04d; --dim2:#177a3a; --hi:#d8ffe4; --key:#062a12; --tick:#39ff6a66;
-  --amber:#39ff6a; --amber2:#1fae48; --cyan:#b4ffcb; --green:#39ff6a; --violet:#00ffc3; --red:#ff3b30; --blue:#8affb8;
-  --cvol:#7dffa8; --csmp:#2fbf62; --cchd:#c8ffda; --hlsel:#06401c; --hlplay:#0b5e28; --hlhas:#05351a; --onacc:#000;
+  --bg:#000; --well:#000; --panel:#010a05; --panel2:#020d07; --panel3:#031309; --rowb:#061a0d; --rowB:#0b2c15; --line:#2a8a4a; --edge:#2a8a4a;
+  --txt:#8dffb0; --txt2:#74f59c; --dim:#5fd987; --dim2:#46b86c; --hi:#eafff0; --key:#0a3318; --tick:#8dffb088;
+  --amber:#5cff88; --amber2:#2fc95c; --cyan:#c4ffd6; --green:#5cff88; --violet:#3dffd0; --red:#ff3b30; --blue:#8affb8;
+  --cvol:#a8ffc4; --csmp:#6be895; --cchd:#d8ffe4; --hlsel:#0d4d24; --hlplay:#11662e; --hlhas:#0a3d1c; --onacc:#000;
   --mono:WTstm,ui-monospace,Menlo,monospace; --sans:WTstm,ui-monospace,Menlo,monospace; --head:WTjacq,WTstm,monospace;
 }
 /* ===== TRACKER: grey bevelled panels, dark wells, gothic headings ===== */
@@ -275,17 +275,19 @@ html[data-theme=matrix] button:active{background:var(--hlplay)}
 html[data-theme=matrix] :is(button.on,.seg3 button.on,.gsteps button.on){background:var(--amber);color:#000;border-color:var(--amber)}
 html[data-theme=matrix] .dev{background:var(--panel);border:1px solid var(--line);box-shadow:none;padding:8px 10px 10px}
 html[data-theme=matrix] .dev:before,html[data-theme=matrix] .dev:after,html[data-theme=matrix] .screw{display:none}
-html[data-theme=matrix] .devh b{font:400 23px/1 var(--head);letter-spacing:.03em;color:var(--hi)}
-html[data-theme=matrix] .devh b:before{content:"> "}
+html[data-theme=matrix] .devh b{font:700 14px/1 var(--mono);letter-spacing:.2em;color:var(--hi)}
+html[data-theme=matrix] .dev>.devh b:before{content:"> ";color:var(--amber)}
 html[data-theme=matrix] .devh .led{border-radius:0;box-shadow:none;width:8px;height:12px}
 html[data-theme=matrix] .scroll{background:#000}
-html[data-theme=matrix] #logo{font:400 14px/1 var(--head);letter-spacing:0;color:var(--hi)}
+html[data-theme=matrix] body{font-size:15px}
+html[data-theme=matrix] .hint{color:var(--txt2)}
+html[data-theme=matrix] #logo{font:700 13px/1 var(--mono);letter-spacing:.12em;color:var(--hi)}
 html[data-theme=matrix] #start .big{font:400 46px/1 var(--head);letter-spacing:.02em;color:var(--hi)}
-html[data-theme=matrix] .sh-h h3{font:400 20px/1 var(--head);letter-spacing:.03em;color:var(--hi)}
+html[data-theme=matrix] .sh-h h3{font:700 13px/1 var(--mono);letter-spacing:.14em;color:var(--hi)}
 html[data-theme=matrix] .strip,html[data-theme=matrix] .slot{background:#000;border:1px solid var(--line)}
 html[data-theme=matrix] input[type=range]::-webkit-slider-thumb{border-radius:0;border:1px solid #000}
 html[data-theme=matrix] .fader .fill{background:var(--amber2)}
-html[data-theme=matrix] #piano .w{color:var(--dim);border-color:var(--line)} html[data-theme=matrix] #piano .k{background:#000;border-color:var(--line)}
+html[data-theme=matrix] #piano .w{background:#123f20;color:var(--txt);border-color:#000} html[data-theme=matrix] #piano .k{background:#000;border:1px solid var(--line)}
 /* segmented LED meters */
 html[data-theme=matrix] .tpv .tpf{-webkit-mask:repeating-linear-gradient(0deg,#000 0 3px,transparent 3px 5px);mask:repeating-linear-gradient(0deg,#000 0 3px,transparent 3px 5px)}
 html[data-theme=matrix] .tpv{border:1px solid var(--line)}
@@ -312,6 +314,7 @@ html[data-theme=tracker] #tabs{background:var(--panel);border-top:1px solid #161
 html[data-theme=tracker] #tabs button{background:none;box-shadow:none;color:#3a3e45;font:400 20px var(--head);letter-spacing:.06em}
 html[data-theme=tracker] #tabs button.on{color:#7d3b00;box-shadow:inset 0 3px 0 #e48a1f;background:none}
 html[data-theme=tracker] .seg{border:0}
+html[data-theme=tracker] #patbar{background:var(--panel);box-shadow:inset 0 1px 0 #d5d8dd,inset 0 -1px 0 #5c6068;border-bottom:1px solid #16171a}
 html[data-theme=tracker] #pad{background:var(--panel);border-top:1px solid #16171a}
 html[data-theme=tracker] .sheet{background:var(--panel);border-top:2px solid #d5d8dd}
 html[data-theme=tracker] .sh-h h3{font:400 22px/1 var(--head);letter-spacing:.03em;color:#141518}
@@ -1528,7 +1531,7 @@ function chordName(d) { const S = scaleSteps(), L = S.length, iv = k => { const 
 function resolveCell(p, t, r) { const c = p.tracks[t][r]; if (!c || c.dg === undefined) return false; const n = clamp(degNote(c.dg + (P.tracks[t].mel ? chordAt(p, r) : 0)), 0, 119); if (c.n === n) return false; c.n = n; return true; }
 function resolveAll() { P.patterns.forEach((p, pi) => { let ch = false; for (let t = 0; t < NTR; t++) for (let r = 0; r < p.len; r++) if (resolveCell(p, t, r)) ch = true; if (ch) sendPat(pi); }); refreshAll(); }
 
-const VER = 'v43';
+const VER = 'v44';
 const UI = { pat: 0, row: 0, tr: 0, oct: 4, smp: 0, step: 1, sel: null, selOn: false, follow: true, mode: 'pattern', playing: false, view: 'vPat', ord: 0, clip: null, bank: 0, insTr: 0 };
 // ---------------- undo tree: every edit is a node; going back and editing starts a new branch and keeps the old one ----------------
 const UT = { root: { id: 0, parent: null, kids: [], t: Date.now() }, n: 0, nodes: 0, bytes: 0 }; UT.cur = UT.root;
