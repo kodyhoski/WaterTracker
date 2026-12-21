@@ -1,6 +1,6 @@
 {
-  "name": "Tessera",
-  "short_name": "Tessera",
+  "name": "WaterTracker",
+  "short_name": "WaterTracker",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
